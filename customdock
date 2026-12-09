@@ -1,0 +1,185 @@
+#!/bin/zsh
+setopt NO_UNSET PIPE_FAIL
+umask 077
+
+root=${0:A:h}
+output="$root/outputs"
+app="$output/CustomDock.app"
+state="$output/state"
+ready="$state/ready"
+snapshot="$state/dock-settings.plist"
+applied="$state/applied"
+domain=com.apple.dock
+keys=(autohide autohide-delay digduration-duration)
+delay=20
+
+panel_pid() {
+    local pid
+    [[ -r "$ready" ]] && IFS= read -r pid < "$ready" || return 1
+    [[ "$pid" == <-> && "$pid" -gt 1 ]] || return 1
+    [[ $(/bin/ps -ww -p "$pid" -o comm= 2>/dev/null) == "$app/Contents/MacOS/CustomDock" ]] || return 1
+    print -r -- "$pid"
+}
+
+start_panel() {
+    panel_pid >/dev/null && return 0
+    /usr/bin/open -g "$app" || return 1
+    local attempt
+    for attempt in {1..100}; do
+        panel_pid >/dev/null && return 0
+        sleep 0.1
+    done
+    print -u2 'CustomDock did not report readiness. Check its Accessibility access and try again.'
+    return 1
+}
+
+stop_panel() {
+    local pid attempt
+    pid=$(panel_pid) || return 0
+    kill -TERM "$pid" || return 1
+    for attempt in {1..40}; do
+        panel_pid >/dev/null || return 0
+        sleep 0.1
+    done
+    print -u2 'CustomDock did not quit.'
+    return 1
+}
+
+restart_system_dock() {
+    local before after attempt
+    before=$(/usr/bin/pgrep -xu "$EUID" Dock) || return 1
+    [[ "$before" == <-> ]] && kill -TERM "$before" || return 1
+    for attempt in {1..80}; do
+        if after=$(/usr/bin/pgrep -xu "$EUID" Dock) && [[ "$after" == <-> && "$after" != "$before" ]]; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    print -u2 'macOS did not confirm that the system Dock restarted.'
+    return 1
+}
+
+capture_settings() {
+    local original=$1 journal=$2 key kind value
+    /usr/bin/defaults export "$domain" - > "$original" || return 1
+    /usr/bin/plutil -create xml1 "$journal" || return 1
+    for key in "${keys[@]}"; do
+        if ! kind=$(/usr/bin/plutil -type "$key" "$original" 2>/dev/null); then
+            continue
+        fi
+        value=$(/usr/bin/plutil -extract "$key" raw -o - "$original") || return 1
+        /usr/bin/plutil -insert "$key" "-$kind" "$value" "$journal" || return 1
+    done
+    mv "$journal" "$snapshot"
+}
+
+save_settings() {
+    [[ ! -e "$snapshot" ]] || return 0
+    local stage result
+    stage=$(mktemp -d "$state/.capture.XXXXXXXX") || return 1
+    capture_settings "$stage/original.plist" "$stage/snapshot.plist"
+    result=$?
+    rm -rf -- "$stage"
+    return "$result"
+}
+
+restore_settings() {
+    [[ -f "$snapshot" ]] || return 0
+    /usr/bin/plutil -lint -s "$snapshot" || return 1
+    local key kind value
+    for key in "${keys[@]}"; do
+        if kind=$(/usr/bin/plutil -type "$key" "$snapshot" 2>/dev/null); then
+            value=$(/usr/bin/plutil -extract "$key" raw -o - "$snapshot") || return 1
+            [[ "$kind" == integer ]] && kind=int
+            /usr/bin/defaults write "$domain" "$key" "-$kind" "$value" || return 1
+        elif /usr/bin/defaults read-type "$domain" "$key" >/dev/null 2>&1; then
+            /usr/bin/defaults delete "$domain" "$key" || return 1
+        fi
+    done
+    restart_system_dock && rm -f -- "$snapshot" "$applied"
+}
+
+settings_match() {
+    local settings key value
+    settings=$(/usr/bin/defaults export "$domain" -) || return 1
+    value=$(print -r -- "$settings" | /usr/bin/plutil -extract autohide raw -o - - 2>/dev/null) || return 1
+    [[ "$value" == true ]] || return 1
+    for key in autohide-delay digduration-duration; do
+        value=$(print -r -- "$settings" | /usr/bin/plutil -extract "$key" raw -o - - 2>/dev/null) || return 1
+        [[ "$value" =~ "^$delay([.]0+)?\$" ]] || return 1
+    done
+    return 0
+}
+
+suppress_system_dock() {
+    save_settings &&
+        /usr/bin/defaults write "$domain" autohide -bool true &&
+        /usr/bin/defaults write "$domain" autohide-delay -float "$delay" &&
+        /usr/bin/defaults write "$domain" digduration-duration -float "$delay" &&
+        restart_system_dock && panel_pid >/dev/null && : > "$applied"
+}
+
+start() {
+    if [[ ! -x "$app/Contents/MacOS/CustomDock" ]]; then
+        print -u2 'Build CustomDock first with ./scripts/build.sh.'
+        return 1
+    fi
+    if panel_pid >/dev/null && [[ -f "$applied" && -f "$snapshot" ]] && settings_match; then
+        print 'CustomDock is running.'
+        return 0
+    fi
+    if ! start_panel; then
+        if ! restore_settings; then
+            print -u2 'CustomDock kept the settings snapshot. Retry ./customdock stop.'
+        fi
+        return 1
+    fi
+    if suppress_system_dock; then
+        print 'CustomDock is running.'
+        return 0
+    fi
+    print -u2 'Could not start CustomDock. Restoring the system Dock.'
+    stop_panel
+    if ! restore_settings; then
+        print -u2 'CustomDock kept the settings snapshot. Retry ./customdock stop.'
+    fi
+    return 1
+}
+
+stop() {
+    if ! stop_panel || ! restore_settings; then
+        print -u2 'Could not stop CustomDock cleanly. The settings snapshot was retained.'
+        return 1
+    fi
+    print 'CustomDock is stopped.'
+}
+
+status() {
+    local pid
+    if pid=$(panel_pid); then
+        print "CustomDock is running (PID $pid)."
+    else
+        print 'CustomDock is stopped.'
+    fi
+    if [[ -f "$snapshot" ]]; then
+        print 'A system Dock settings snapshot is present.'
+    fi
+}
+
+locked=false
+if [[ ${1:-} == --locked ]]; then
+    locked=true
+    shift
+fi
+if [[ $# != 1 || ( $1 != start && $1 != stop && $1 != status ) ]]; then
+    print -u2 'Usage: ./customdock start | stop | status'
+    exit 2
+fi
+if [[ $1 == status ]]; then
+    status
+elif [[ $locked == false ]]; then
+    mkdir -p "$state" || exit 1
+    exec /usr/bin/lockf -kt 12 "$state/control.lock" /bin/zsh "$0" --locked "$1"
+else
+    "$1"
+fi
